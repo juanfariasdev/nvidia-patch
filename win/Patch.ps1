@@ -19,7 +19,10 @@ param(
     [switch]$ApplyP0Rebar,
     [switch]$RestoreProfile,
     [switch]$ApplyGamingTweaks,
-    [switch]$RestoreGamingTweaks
+    [switch]$RestoreGamingTweaks,
+    [switch]$CleanShaderCache,
+    [switch]$EnableDlssOverride,
+    [switch]$DisableDlssOverride
 )
 
 $ErrorActionPreference = 'Stop'
@@ -469,6 +472,68 @@ function Invoke-GamingTweaks {
     Write-Host "[OK] Applied via NVAPI: $label" -ForegroundColor Green
 }
 
+function Get-DlssOverrideStatus {
+    try {
+        Initialize-NvapiDrs
+        $en     = [NvapiDrsClient]::GetBaseDword(0x10E41E01)
+        $preset = [NvapiDrsClient]::GetBaseDword(0x10E41DF3)
+        if ($en -eq 1) {
+            return @{ Active = $true; Text = "Active (Latest DLL + Preset 0x$($preset.ToString('X')))"; Color = [ConsoleColor]::Green }
+        }
+        return @{ Active = $false; Text = 'Default (Game Controlled)'; Color = [ConsoleColor]::DarkGray }
+    } catch {
+        return @{ Active = $false; Text = 'Unavailable (nvapi64.dll)'; Color = [ConsoleColor]::DarkGray }
+    }
+}
+
+function Invoke-DlssOverride {
+    param([bool]$Enable, [switch]$DryRun)
+    $label = if ($Enable) { 'DLSS Override (Latest DLL + Preset K Transformer)' } else { 'DLSS Default (Game Controlled)' }
+    if ($DryRun) {
+        Write-Host "[DRY-RUN] Would apply via NVAPI DRS: $label" -ForegroundColor Yellow
+        return
+    }
+    Initialize-NvapiDrs
+    $ids  = [uint32[]]@(0x10E41E01, 0x10E41DF3)
+    $vals = if ($Enable) { [uint32[]]@(1, 0x0000000B) } else { [uint32[]]@(0, 0) }
+    [NvapiDrsClient]::ApplyDwords($ids, $vals)
+    Write-Host "[OK] Applied via NVAPI: $label" -ForegroundColor Green
+}
+
+function Invoke-ShaderCacheCleaner {
+    param([switch]$DryRun)
+    $cacheDirs = @(
+        (Join-Path $env:LOCALAPPDATA 'NVIDIA\DXCache'),
+        (Join-Path $env:LOCALAPPDATA 'NVIDIA\GLCache'),
+        (Join-Path $env:LOCALAPPDATA 'NVIDIA\OptixCache'),
+        (Join-Path $env:LOCALAPPDATA 'D3DSCache'),
+        (Join-Path $env:APPDATA 'NVIDIA\ComputeCache')
+    )
+    $totalBytes = 0L; $removedBytes = 0L; $skipped = 0
+    foreach ($dir in $cacheDirs) {
+        if (-not (Test-Path $dir -EA SilentlyContinue)) { continue }
+        $files = Get-ChildItem -Path $dir -Recurse -File -EA SilentlyContinue
+        $dirBytes = ($files | Measure-Object -Property Length -Sum).Sum
+        if (-not $dirBytes) { $dirBytes = 0L }
+        $totalBytes += $dirBytes
+        $mb = [math]::Round($dirBytes / 1MB, 2)
+        if ($DryRun) {
+            Write-Host "  [DRY-RUN] $dir -> $mb MB" -ForegroundColor Yellow
+            continue
+        }
+        foreach ($f in $files) {
+            try { Remove-Item -LiteralPath $f.FullName -Force -EA Stop; $removedBytes += $f.Length }
+            catch { $skipped++ }
+        }
+        Write-Host "  Cleaned $dir ($mb MB)" -ForegroundColor Gray
+    }
+    if ($DryRun) {
+        Write-Host ("[DRY-RUN] Total shader cache found: {0:N2} MB" -f ($totalBytes / 1MB)) -ForegroundColor Yellow
+    } else {
+        Write-Host ("[OK] Freed {0:N2} MB of shader cache ({1} in-use files skipped)." -f ($removedBytes / 1MB), $skipped) -ForegroundColor Green
+    }
+}
+
 function Invoke-Rollback {
     param([string]$BackupDir, [string[]]$TargetDlls, [switch]$DryRun)
     if (-not (Test-Path $BackupDir)) { throw "Backup directory not found: $BackupDir" }
@@ -525,7 +590,7 @@ function Get-PatchStatusSummary {
 }
 
 function Show-InteractiveMenu {
-    param([string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus, [bool]$SigBypassed, [hashtable]$GpuProfileStatus, [hashtable]$GamingStatus)
+    param([string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus, [bool]$SigBypassed, [hashtable]$GpuProfileStatus, [hashtable]$GamingStatus, [hashtable]$DlssStatus)
     Write-Host '============================================' -ForegroundColor Cyan
     Write-Host ' NVIDIA NVENC Patch - Windows' -ForegroundColor Cyan
     Write-Host '============================================' -ForegroundColor Cyan
@@ -542,6 +607,8 @@ function Show-InteractiveMenu {
     Write-Host $GpuProfileStatus.Text -ForegroundColor $GpuProfileStatus.Color
     Write-Host '  Gaming Tweaks  : ' -NoNewline -ForegroundColor White
     Write-Host $GamingStatus.Text -ForegroundColor $GamingStatus.Color
+    Write-Host '  DLSS Override  : ' -NoNewline -ForegroundColor White
+    Write-Host $DlssStatus.Text -ForegroundColor $DlssStatus.Color
     Write-Host '--------------------------------------------' -ForegroundColor DarkGray
 
     if ($IsSupported) {
@@ -561,11 +628,14 @@ function Show-InteractiveMenu {
     Write-Host '  [8] Restore GPU Profile: NVIDIA Defaults' -ForegroundColor White
     Write-Host '  [9] Apply Gaming Tweaks (Max Perf + Low Latency + Unlimited Cache)' -ForegroundColor White
     Write-Host '  [0] Restore Gaming Tweaks (Optimal + LL Off + 16GB Cache)' -ForegroundColor White
+    Write-Host '  [A] Clean Shader Cache (DXCache / GLCache / D3DSCache)' -ForegroundColor White
+    $dlssLabel = if ($DlssStatus.Active) { '  [B] Disable DLSS Override (Restore Game Controlled)' } else { '  [B] Enable DLSS Override (Latest DLL + Preset K Transformer)' }
+    Write-Host $dlssLabel -ForegroundColor White
     Write-Host ''
 
-    $valid = if ($IsSupported) { @('1','2','3','4','5','6','7','8','9','0') } else { @('2','3','4','5','6','7','8','9','0') }
+    $valid = if ($IsSupported) { @('1','2','3','4','5','6','7','8','9','0','A','B') } else { @('2','3','4','5','6','7','8','9','0','A','B') }
     while ($true) {
-        $c = (Read-Host ($(if ($IsSupported) { 'Select an option [0-9]: ' } else { 'Select an option [0,2-9]: ' }))).Trim()
+        $c = (Read-Host ($(if ($IsSupported) { 'Select an option [0-9,A,B]: ' } else { 'Select an option [0,2-9,A,B]: ' }))).Trim().ToUpperInvariant()
         if ($valid -contains $c) { return $c }
         Write-Host "Invalid selection '$c'. Choose one of: $($valid -join ', ')." -ForegroundColor Yellow
     }
@@ -586,7 +656,8 @@ if ($Menu) {
     $sigBypassed      = Get-SigCheckStatus
     $gpuProfileStatus = Get-GpuProfileStatus
     $gamingStatus     = Get-GamingTweaksStatus
-    $sel = Show-InteractiveMenu -PlatformName $detectedPlatform -VersionName $detectedVersion -IsSupported $isSupported -PatchStatus $patchStatus -SigBypassed $sigBypassed -GpuProfileStatus $gpuProfileStatus -GamingStatus $gamingStatus
+    $dlssStatus       = Get-DlssOverrideStatus
+    $sel = Show-InteractiveMenu -PlatformName $detectedPlatform -VersionName $detectedVersion -IsSupported $isSupported -PatchStatus $patchStatus -SigBypassed $sigBypassed -GpuProfileStatus $gpuProfileStatus -GamingStatus $gamingStatus -DlssStatus $dlssStatus
     switch ($sel) {
         '1' {
             if (-not (Confirm-MenuAction -Title 'Applying Official NVENC Patch' -Color Yellow -Warnings @(
@@ -660,12 +731,33 @@ if ($Menu) {
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $RestoreGamingTweaks = $true
         }
+        'A' {
+            if (-not (Confirm-MenuAction -Title 'Cleaning Shader Cache' -Color Yellow -Warnings @(
+                'Deletes cached DirectX/OpenGL/Compute shaders (games will rebuild them on next launch).',
+                'In-use files are skipped automatically.'
+            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+            $CleanShaderCache = $true
+        }
+        'B' {
+            if ($dlssStatus.Active) {
+                if (-not (Confirm-MenuAction -Title 'Disabling DLSS Override' -Color Yellow -Warnings @(
+                    'Restores DLSS DLL/Preset control back to each game.'
+                ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+                $DisableDlssOverride = $true
+            } else {
+                if (-not (Confirm-MenuAction -Title 'Enabling DLSS Override' -Color Yellow -Warnings @(
+                    'Overrides DLSS-SR with latest installed DLL and Preset K (Transformer).',
+                    'For per-game DLAA/scaling tweaks in older titles, see emoose/DLSSTweaks on NexusMods.'
+                ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+                $EnableDlssOverride = $true
+            }
+        }
     }
     Write-Host ''
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $DryRun -and -not $isAdmin) {
+if (-not $DryRun -and -not $CleanShaderCache -and -not $isAdmin) {
     $fwd = @{}; foreach ($k in $PSBoundParameters.Keys) { if ($k -ne 'Menu') { $fwd[$k] = $PSBoundParameters[$k] } }
     if ($Rollback)            { $fwd['Rollback'] = $true }
     if ($Beta)                { $fwd['Beta'] = $true }
@@ -675,6 +767,8 @@ if (-not $DryRun -and -not $isAdmin) {
     if ($RestoreProfile)      { $fwd['RestoreProfile'] = $true }
     if ($ApplyGamingTweaks)   { $fwd['ApplyGamingTweaks'] = $true }
     if ($RestoreGamingTweaks) { $fwd['RestoreGamingTweaks'] = $true }
+    if ($EnableDlssOverride)  { $fwd['EnableDlssOverride'] = $true }
+    if ($DisableDlssOverride) { $fwd['DisableDlssOverride'] = $true }
     Request-Elevation -ScriptPath $PSCommandPath -BoundParams $fwd
 }
 
@@ -688,6 +782,9 @@ try {
     if ($RestoreProfile)      { Invoke-NvidiaProfile -EnableP0Rebar $false -DryRun:$DryRun; exit 0 }
     if ($ApplyGamingTweaks)   { Invoke-GamingTweaks  -Enable $true  -DryRun:$DryRun; exit 0 }
     if ($RestoreGamingTweaks) { Invoke-GamingTweaks  -Enable $false -DryRun:$DryRun; exit 0 }
+    if ($CleanShaderCache)    { Invoke-ShaderCacheCleaner -DryRun:$DryRun; exit 0 }
+    if ($EnableDlssOverride)  { Invoke-DlssOverride -Enable $true  -DryRun:$DryRun; exit 0 }
+    if ($DisableDlssOverride) { Invoke-DlssOverride -Enable $false -DryRun:$DryRun; exit 0 }
     if ($Rollback) { Invoke-Rollback -BackupDir $backupDir -TargetDlls $targetDlls -DryRun:$DryRun; exit 0 }
     if ($Beta) {
         if ($patchDir) { Write-Host "Note: Official patch folder exists ($patchDir), running Beta scan as requested." -ForegroundColor Yellow }

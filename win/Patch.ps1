@@ -589,10 +589,20 @@ function Get-PatchStatusSummary {
     return @{ Text = 'Unknown (Modified or unrecognized DLL)'; Color = [ConsoleColor]::DarkGray }
 }
 
-function Show-InteractiveMenu {
-    param([string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus, [bool]$SigBypassed, [hashtable]$GpuProfileStatus, [hashtable]$GamingStatus, [hashtable]$DlssStatus)
+function Read-MenuChoice {
+    param([string[]]$Valid, [string]$Prompt)
+    while ($true) {
+        $c = (Read-Host $Prompt).Trim().ToUpperInvariant()
+        if ($Valid -contains $c) { return $c }
+        Write-Host "Invalid selection '$c'. Choose one of: $($Valid -join ', ')." -ForegroundColor Yellow
+    }
+}
+
+function Show-StatusHeader {
+    param([string]$Title, [string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus, [bool]$SigBypassed, [hashtable]$GpuProfileStatus, [hashtable]$GamingStatus, [hashtable]$DlssStatus)
+    Write-Host ''
     Write-Host '============================================' -ForegroundColor Cyan
-    Write-Host ' NVIDIA NVENC Patch - Windows' -ForegroundColor Cyan
+    Write-Host " $Title" -ForegroundColor Cyan
     Write-Host '============================================' -ForegroundColor Cyan
     Write-Host "  Platform       : $PlatformName" -ForegroundColor White
     Write-Host "  Driver Version : $VersionName" -ForegroundColor White
@@ -610,34 +620,67 @@ function Show-InteractiveMenu {
     Write-Host '  DLSS Override  : ' -NoNewline -ForegroundColor White
     Write-Host $DlssStatus.Text -ForegroundColor $DlssStatus.Color
     Write-Host '--------------------------------------------' -ForegroundColor DarkGray
+}
 
-    if ($IsSupported) {
-        Write-Host '  [1] Apply NVENC Patch ' -NoNewline -ForegroundColor White
-        Write-Host '(Officially supported)' -ForegroundColor Green
-    } else {
-        Write-Host '  [1] Apply NVENC Patch (Not officially supported - disabled)' -ForegroundColor DarkGray
-    }
-    Write-Host '  [2] Rollback (Restore Original DLLs)' -ForegroundColor White
-    Write-Host '  [3] Dry-Run (Check Status Only)' -ForegroundColor White
-    Write-Host '  [4] Test NVENC (Run Benchmark)' -ForegroundColor White
-    $betaLabel = if ($IsSupported) { '  [5] Beta Auto-Patch (Experimental)' } else { '  [5] Beta Auto-Patch (Experimental - Only option for unsupported driver)' }
-    Write-Host $betaLabel -ForegroundColor Red
-    $sigLabel = if ($SigBypassed) { '  [6] Remove Skip Signature Check (Restore Default)' } else { '  [6] Apply Skip Signature Check (Streaming Fix)' }
-    Write-Host $sigLabel -ForegroundColor White
-    Write-Host '  [7] Apply GPU Profile: P0 State + Global rBAR' -ForegroundColor White
-    Write-Host '  [8] Restore GPU Profile: NVIDIA Defaults' -ForegroundColor White
-    Write-Host '  [9] Apply Gaming Tweaks (Max Perf + Low Latency + Unlimited Cache)' -ForegroundColor White
-    Write-Host '  [0] Restore Gaming Tweaks (Optimal + LL Off + 16GB Cache)' -ForegroundColor White
-    Write-Host '  [A] Clean Shader Cache (DXCache / GLCache / D3DSCache)' -ForegroundColor White
-    $dlssLabel = if ($DlssStatus.Active) { '  [B] Disable DLSS Override (Restore Game Controlled)' } else { '  [B] Enable DLSS Override (Latest DLL + Preset K Transformer)' }
-    Write-Host $dlssLabel -ForegroundColor White
-    Write-Host ''
-
-    $valid = if ($IsSupported) { @('1','2','3','4','5','6','7','8','9','0','A','B') } else { @('2','3','4','5','6','7','8','9','0','A','B') }
+function Show-InteractiveMenu {
+    param([string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus, [bool]$SigBypassed, [hashtable]$GpuProfileStatus, [hashtable]$GamingStatus, [hashtable]$DlssStatus)
     while ($true) {
-        $c = (Read-Host ($(if ($IsSupported) { 'Select an option [0-9,A,B]: ' } else { 'Select an option [0,2-9,A,B]: ' }))).Trim().ToUpperInvariant()
-        if ($valid -contains $c) { return $c }
-        Write-Host "Invalid selection '$c'. Choose one of: $($valid -join ', ')." -ForegroundColor Yellow
+        Show-StatusHeader -Title 'NVIDIA NVENC Patch - Main Menu' -PlatformName $PlatformName -VersionName $VersionName -IsSupported $IsSupported -PatchStatus $PatchStatus -SigBypassed $SigBypassed -GpuProfileStatus $gpuProfileStatus -GamingStatus $GamingStatus -DlssStatus $DlssStatus
+        Write-Host '  [1] NVENC Patch & Driver' -ForegroundColor White
+        Write-Host '  [2] GPU Performance & Profiles (NVAPI)' -ForegroundColor White
+        Write-Host '  [3] Benchmark & Maintenance' -ForegroundColor White
+        Write-Host '  [0] Exit' -ForegroundColor DarkGray
+        Write-Host ''
+        $cat = Read-MenuChoice -Valid @('1','2','3','0') -Prompt 'Select a category [0-3]: '
+        if ($cat -eq '0') { return 'EXIT' }
+
+        if ($cat -eq '1') {
+            Write-Host "`n--- NVENC Patch & Driver ---" -ForegroundColor Cyan
+            if ($IsSupported) {
+                Write-Host '  [1] Apply Official NVENC Patch ' -NoNewline -ForegroundColor White
+                Write-Host '(Officially supported)' -ForegroundColor Green
+            } else {
+                Write-Host '  [1] Apply Official NVENC Patch (Not officially supported - disabled)' -ForegroundColor DarkGray
+            }
+            $betaLabel = if ($IsSupported) { '  [2] Beta Auto-Patch (Experimental)' } else { '  [2] Beta Auto-Patch (Experimental - Only option for unsupported driver)' }
+            Write-Host $betaLabel -ForegroundColor Red
+            Write-Host '  [3] Rollback (Restore Original DLLs)' -ForegroundColor White
+            Write-Host '  [4] Dry-Run (Check Patch Status Only)' -ForegroundColor White
+            $sigLabel = if ($SigBypassed) { '  [5] Remove Skip Signature Check (Restore Default)' } else { '  [5] Apply Skip Signature Check (Streaming Fix)' }
+            Write-Host $sigLabel -ForegroundColor White
+            Write-Host '  [0] Back' -ForegroundColor DarkGray
+            Write-Host ''
+            $valid = if ($IsSupported) { @('1','2','3','4','5','0') } else { @('2','3','4','5','0') }
+            $sub = Read-MenuChoice -Valid $valid -Prompt ($(if ($IsSupported) { 'Select an option [0-5]: ' } else { 'Select an option [0,2-5]: ' }))
+            if ($sub -eq '0') { continue }
+            return "1.$sub"
+        }
+
+        if ($cat -eq '2') {
+            Write-Host "`n--- GPU Performance & Profiles (NVAPI) ---" -ForegroundColor Cyan
+            Write-Host '  [1] Apply GPU Profile: P0 State + Global rBAR' -ForegroundColor White
+            Write-Host '  [2] Restore GPU Profile: NVIDIA Defaults' -ForegroundColor White
+            Write-Host '  [3] Apply Gaming Tweaks (Max Perf + Low Latency + Unlimited Cache)' -ForegroundColor White
+            Write-Host '  [4] Restore Gaming Tweaks (Optimal + LL Off + 16GB Cache)' -ForegroundColor White
+            $dlssLabel = if ($DlssStatus.Active) { '  [5] Disable DLSS Override (Restore Game Controlled)' } else { '  [5] Enable DLSS Override (Latest DLL + Preset K Transformer)' }
+            Write-Host $dlssLabel -ForegroundColor White
+            Write-Host '  [0] Back' -ForegroundColor DarkGray
+            Write-Host ''
+            $sub = Read-MenuChoice -Valid @('1','2','3','4','5','0') -Prompt 'Select an option [0-5]: '
+            if ($sub -eq '0') { continue }
+            return "2.$sub"
+        }
+
+        if ($cat -eq '3') {
+            Write-Host "`n--- Benchmark & Maintenance ---" -ForegroundColor Cyan
+            Write-Host '  [1] Run NVENC Benchmark (P4 / 15 Sessions / P7)' -ForegroundColor White
+            Write-Host '  [2] Clean Shader Cache (DXCache / GLCache / D3DSCache)' -ForegroundColor White
+            Write-Host '  [0] Back' -ForegroundColor DarkGray
+            Write-Host ''
+            $sub = Read-MenuChoice -Valid @('1','2','0') -Prompt 'Select an option [0-2]: '
+            if ($sub -eq '0') { continue }
+            return "3.$sub"
+        }
     }
 }
 
@@ -659,14 +702,23 @@ if ($Menu) {
     $dlssStatus       = Get-DlssOverrideStatus
     $sel = Show-InteractiveMenu -PlatformName $detectedPlatform -VersionName $detectedVersion -IsSupported $isSupported -PatchStatus $patchStatus -SigBypassed $sigBypassed -GpuProfileStatus $gpuProfileStatus -GamingStatus $gamingStatus -DlssStatus $dlssStatus
     switch ($sel) {
-        '1' {
+        'EXIT' { exit 0 }
+        '1.1' {
             if (-not (Confirm-MenuAction -Title 'Applying Official NVENC Patch' -Color Yellow -Warnings @(
                 'Modifies signed NVIDIA system DLLs in System32 and SysWOW64.',
                 'Close apps using NVENC (OBS, Discord, browsers, Plex) before continuing.',
                 "A backup will be saved under win\backup\$detectedVersion\ for rollback."
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
         }
-        '2' {
+        '1.2' {
+            if (-not (Confirm-MenuAction -Title 'EXPERIMENTAL: Beta Auto-Patch' -Color Red -Warnings @(
+                'Patches system DLLs using heuristic bytecode matching without an official .1337 file.',
+                'An incompatible driver may break NVENC until rolled back or reinstalled.',
+                "A backup will be saved under win\backup\$detectedVersion\ for rollback."
+            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+            $Beta = $true
+        }
+        '1.3' {
             $bakCheck = Join-Path (Join-Path $winRoot 'backup') $detectedVersion
             if (-not (Test-Path $bakCheck)) {
                 Write-Host "`n[INFO] No backup found for driver $detectedVersion ($bakCheck). Nothing to roll back." -ForegroundColor Yellow
@@ -677,21 +729,8 @@ if ($Menu) {
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $Rollback = $true
         }
-        '3' { $DryRun = $true; if (-not $isSupported) { $Beta = $true } }
-        '4' {
-            $bench = Join-Path $winRoot 'tools\patch-tester\nvenc-benchmark.ps1'
-            if (-not (Test-Path $bench)) { Write-Host "[ERROR] Not found: $bench" -ForegroundColor Red; exit 1 }
-            & $bench; exit $LASTEXITCODE
-        }
-        '5' {
-            if (-not (Confirm-MenuAction -Title 'EXPERIMENTAL: Beta Auto-Patch' -Color Red -Warnings @(
-                'Patches system DLLs using heuristic bytecode matching without an official .1337 file.',
-                'An incompatible driver may break NVENC until rolled back or reinstalled.',
-                "A backup will be saved under win\backup\$detectedVersion\ for rollback."
-            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
-            $Beta = $true
-        }
-        '6' {
+        '1.4' { $DryRun = $true; if (-not $isSupported) { $Beta = $true } }
+        '1.5' {
             if ($sigBypassed) {
                 if (-not (Confirm-MenuAction -Title 'Removing Skip Signature Check' -Color Yellow -Warnings @(
                     'Removes the signature bypass keys from HKLM.'
@@ -705,40 +744,33 @@ if ($Menu) {
                 $SkipSigCheck = $true
             }
         }
-        '7' {
+        '2.1' {
             if (-not (Confirm-MenuAction -Title 'Applying GPU Profile: P0 State + Global rBAR' -Color Yellow -Warnings @(
                 'Disables CUDA P2 state (keeps VRAM at P0 max clock under CUDA/NVENC load).',
                 'Forces Resizable BAR globally; some older games may behave differently.'
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $ApplyP0Rebar = $true
         }
-        '8' {
+        '2.2' {
             if (-not (Confirm-MenuAction -Title 'Restoring GPU Profile: NVIDIA Defaults' -Color Yellow -Warnings @(
                 'Re-enables default CUDA P2 State (On) and resets rBAR to driver defaults.'
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $RestoreProfile = $true
         }
-        '9' {
+        '2.3' {
             if (-not (Confirm-MenuAction -Title 'Applying Gaming Tweaks' -Color Yellow -Warnings @(
                 'Sets Power Management = Prefer maximum performance (higher idle power).',
                 'Sets Ultra Low Latency = On and Shader Cache = Unlimited.'
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $ApplyGamingTweaks = $true
         }
-        '0' {
+        '2.4' {
             if (-not (Confirm-MenuAction -Title 'Restoring Gaming Defaults' -Color Yellow -Warnings @(
                 'Restores Power Management = Optimal, Low Latency = Off, Shader Cache = 16GB.'
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $RestoreGamingTweaks = $true
         }
-        'A' {
-            if (-not (Confirm-MenuAction -Title 'Cleaning Shader Cache' -Color Yellow -Warnings @(
-                'Deletes cached DirectX/OpenGL/Compute shaders (games will rebuild them on next launch).',
-                'In-use files are skipped automatically.'
-            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
-            $CleanShaderCache = $true
-        }
-        'B' {
+        '2.5' {
             if ($dlssStatus.Active) {
                 if (-not (Confirm-MenuAction -Title 'Disabling DLSS Override' -Color Yellow -Warnings @(
                     'Restores DLSS DLL/Preset control back to each game.'
@@ -751,6 +783,18 @@ if ($Menu) {
                 ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
                 $EnableDlssOverride = $true
             }
+        }
+        '3.1' {
+            $bench = Join-Path $winRoot 'tools\patch-tester\nvenc-benchmark.ps1'
+            if (-not (Test-Path $bench)) { Write-Host "[ERROR] Not found: $bench" -ForegroundColor Red; exit 1 }
+            & $bench; exit $LASTEXITCODE
+        }
+        '3.2' {
+            if (-not (Confirm-MenuAction -Title 'Cleaning Shader Cache' -Color Yellow -Warnings @(
+                'Deletes cached DirectX/OpenGL/Compute shaders (games will rebuild them on next launch).',
+                'In-use files are skipped automatically.'
+            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+            $CleanShaderCache = $true
         }
     }
     Write-Host ''

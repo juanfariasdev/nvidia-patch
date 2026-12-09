@@ -15,6 +15,7 @@ param(
     [switch]$Beta,
     [switch]$Menu,
     [switch]$SkipSigCheck,
+    [switch]$RemoveSigCheck,
     [switch]$ApplyP0Rebar,
     [switch]$RestoreProfile
 )
@@ -231,45 +232,188 @@ function Invoke-BetaBytecodePatch {
     throw "No known NVENC bytecode signature matched unambiguously in $DllPath."
 }
 
+$Script:SigCheckGuid = '{41FCC608-8496-4DEF-B43E-7D9BD675A6FF}'
+$Script:SigCheckKeys = @(
+    'HKLM:\SOFTWARE\NVIDIA Corporation\Global',
+    'HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm'
+)
+
+function Get-SigCheckStatus {
+    foreach ($k in $Script:SigCheckKeys) {
+        $val = (Get-ItemProperty -Path $k -Name $Script:SigCheckGuid -EA SilentlyContinue).($Script:SigCheckGuid)
+        if ($val -ne 1) { return $false }
+    }
+    return $true
+}
+
 function Invoke-SkipSigCheck {
-    param([switch]$DryRun)
-    $regPath = Join-Path $PSScriptRoot 'skip_sig_check\skip_sig_check.reg'
-    if (-not (Test-Path $regPath)) { throw "Missing registry file: $regPath" }
-    if ($DryRun) {
-        Write-Host "[DRY-RUN] Would import registry keys from $regPath" -ForegroundColor Yellow
+    param([switch]$Remove, [switch]$DryRun)
+    if ($Remove) {
+        if ($DryRun) { Write-Host '[DRY-RUN] Would remove Skip Signature Check registry keys.' -ForegroundColor Yellow; return }
+        foreach ($k in $Script:SigCheckKeys) { Remove-ItemProperty -Path $k -Name $Script:SigCheckGuid -EA SilentlyContinue }
+        Write-Host '[OK] Skip Signature Check registry keys removed.' -ForegroundColor Green
         return
     }
+    $regPath = Join-Path $PSScriptRoot 'skip_sig_check\skip_sig_check.reg'
+    if (-not (Test-Path $regPath)) { throw "Missing registry file: $regPath" }
+    if ($DryRun) { Write-Host "[DRY-RUN] Would import registry keys from $regPath" -ForegroundColor Yellow; return }
     & reg.exe import $regPath
     if ($LASTEXITCODE -ne 0) { throw "reg import failed (exit $LASTEXITCODE)" }
     Write-Host '[OK] Skip Signature Check registry keys applied (reboot/driver restart may be required).' -ForegroundColor Green
 }
 
+function Initialize-NvapiDrs {
+    if ('NvapiDrsClient' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class NvapiDrsClient {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibrary(string lpFileName);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate IntPtr QueryInterfaceDel(uint id);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int InitDel();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int CreateSessionDel(ref IntPtr hSession);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int DestroySessionDel(IntPtr hSession);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int LoadSettingsDel(IntPtr hSession);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int SaveSettingsDel(IntPtr hSession);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetBaseProfileDel(IntPtr hSession, ref IntPtr hProfile);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetSettingDel(IntPtr hSession, IntPtr hProfile, uint settingId, ref NVDRS_SETTING setting, ref uint x);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int SetSettingDel(IntPtr hSession, IntPtr hProfile, ref NVDRS_SETTING setting, uint x, uint y);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 8, CharSet = CharSet.Unicode)]
+    private struct NVDRS_SETTING {
+        public uint version;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 2048)] public string settingName;
+        public uint settingId;
+        public int settingType;     // 0 = DWORD, 4 = QWORD
+        public int settingLocation;
+        public uint isCurrentPredefined;
+        public uint isPredefinedValid;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4100)] public byte[] predefinedValue;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 4100)] public byte[] currentValue;
+    }
+
+    private static QueryInterfaceDel _qi;
+    private static CreateSessionDel _create;
+    private static DestroySessionDel _destroy;
+    private static LoadSettingsDel _load;
+    private static SaveSettingsDel _save;
+    private static GetBaseProfileDel _base;
+    private static GetSettingDel _get;
+    private static SetSettingDel _set;
+
+    private static T GetDel<T>(uint id1, uint id2 = 0) where T : class {
+        IntPtr p = _qi(id1);
+        if (p == IntPtr.Zero && id2 != 0) p = _qi(id2);
+        if (p == IntPtr.Zero) throw new Exception("NVAPI function not found: 0x" + id1.ToString("X8"));
+        return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+    }
+
+    private static void EnsureInit() {
+        if (_create != null) return;
+        IntPtr mod = LoadLibrary("nvapi64.dll");
+        if (mod == IntPtr.Zero) throw new Exception("Failed to load nvapi64.dll");
+        IntPtr qiPtr = GetProcAddress(mod, "nvapi_QueryInterface");
+        if (qiPtr == IntPtr.Zero) throw new Exception("nvapi_QueryInterface not found");
+        _qi = (QueryInterfaceDel)Marshal.GetDelegateForFunctionPointer(qiPtr, typeof(QueryInterfaceDel));
+        var init = GetDel<InitDel>(0x0150E828);
+        int st = init();
+        if (st != 0) throw new Exception("NvAPI_Initialize failed: " + st);
+        _create  = GetDel<CreateSessionDel>(0x0694D52E);
+        _destroy = GetDel<DestroySessionDel>(0xDAD9CFF8);
+        _load    = GetDel<LoadSettingsDel>(0x375DBD6B);
+        _save    = GetDel<SaveSettingsDel>(0xFCBC7E14);
+        _base    = GetDel<GetBaseProfileDel>(0xDA8466A0);
+        _get     = GetDel<GetSettingDel>(0xEA99498D, 0x73BF8338);
+        _set     = GetDel<SetSettingDel>(0x8A2CF5F5, 0x577DD202);
+    }
+
+    private static NVDRS_SETTING NewSetting(uint id, int type) {
+        return new NVDRS_SETTING {
+            version = (uint)Marshal.SizeOf(typeof(NVDRS_SETTING)) | (1u << 16),
+            settingId = id,
+            settingType = type,
+            predefinedValue = new byte[4100],
+            currentValue = new byte[4100]
+        };
+    }
+
+    public static long GetBaseDword(uint settingId) {
+        EnsureInit();
+        IntPtr hSess = IntPtr.Zero, hProf = IntPtr.Zero;
+        if (_create(ref hSess) != 0) return -1;
+        try {
+            if (_load(hSess) != 0 || _base(hSess, ref hProf) != 0) return -1;
+            var s = NewSetting(settingId, 0);
+            uint x = 0;
+            if (_get(hSess, hProf, settingId, ref s, ref x) != 0) return -1;
+            return BitConverter.ToUInt32(s.currentValue, 0);
+        } finally { _destroy(hSess); }
+    }
+
+    public static void ApplySettings(uint[] dwordIds, uint[] dwordVals, uint qwordId, ulong qwordVal) {
+        EnsureInit();
+        IntPtr hSess = IntPtr.Zero, hProf = IntPtr.Zero;
+        int st = _create(ref hSess);
+        if (st != 0) throw new Exception("DRS_CreateSession failed: " + st);
+        try {
+            st = _load(hSess);
+            if (st != 0) throw new Exception("DRS_LoadSettings failed: " + st);
+            st = _base(hSess, ref hProf);
+            if (st != 0) throw new Exception("DRS_GetBaseProfile failed: " + st);
+
+            for (int i = 0; i < dwordIds.Length; i++) {
+                var s = NewSetting(dwordIds[i], 0);
+                Buffer.BlockCopy(BitConverter.GetBytes(dwordVals[i]), 0, s.currentValue, 0, 4);
+                st = _set(hSess, hProf, ref s, 0, 0);
+                if (st != 0) throw new Exception("DRS_SetSetting(0x" + dwordIds[i].ToString("X8") + ") failed: " + st);
+            }
+            var qs = NewSetting(qwordId, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(qwordVal), 0, qs.currentValue, 0, 8);
+            st = _set(hSess, hProf, ref qs, 0, 0);
+            if (st != 0) throw new Exception("DRS_SetSetting(0x" + qwordId.ToString("X8") + ") failed: " + st);
+
+            st = _save(hSess);
+            if (st != 0) throw new Exception("DRS_SaveSettings failed: " + st);
+        } finally { _destroy(hSess); }
+    }
+}
+'@
+}
+
+function Get-GpuProfileStatus {
+    try {
+        Initialize-NvapiDrs
+        $p2   = [NvapiDrsClient]::GetBaseDword(0x50166C5E)
+        $rbar = [NvapiDrsClient]::GetBaseDword(0x000F00BA)
+        if ($p2 -eq 0 -and $rbar -eq 1) {
+            return @{ Text = 'P0 + Global rBAR (Unlocked)'; Color = [ConsoleColor]::Green }
+        }
+        if (($p2 -eq 1 -or $p2 -eq -1) -and ($rbar -eq 0 -or $rbar -eq -1)) {
+            return @{ Text = 'Default (P2 + Auto rBAR)'; Color = [ConsoleColor]::Yellow }
+        }
+        return @{ Text = "Custom (P2=$p2, rBAR=$rbar)"; Color = [ConsoleColor]::Cyan }
+    } catch {
+        return @{ Text = 'Unavailable (nvapi64.dll)'; Color = [ConsoleColor]::DarkGray }
+    }
+}
+
 function Invoke-NvidiaProfile {
-    param([string]$ProfileFileName, [string]$Label, [switch]$DryRun)
-    $nipPath = Join-Path (Join-Path $PSScriptRoot 'profiles') $ProfileFileName
-    if (-not (Test-Path $nipPath)) { throw "Missing profile file: $nipPath" }
-
-    $repoParent = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
-    $candidates = @(
-        (Join-Path $repoParent 'nvidiaProfileInspector\nvidiaProfileInspector.exe'),
-        (Join-Path $PSScriptRoot 'tools\nvidiaProfileInspector\nvidiaProfileInspector.exe')
-    )
-    $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $exe) {
-        $cmd = Get-Command 'nvidiaProfileInspector.exe' -EA SilentlyContinue
-        if ($cmd) { $exe = $cmd.Source }
-    }
-    if (-not $exe) {
-        throw 'nvidiaProfileInspector.exe not found (expected in ..\nvidiaProfileInspector\ or PATH).'
-    }
-
+    param([bool]$EnableP0Rebar, [switch]$DryRun)
+    $label = if ($EnableP0Rebar) { 'P0 State + Global rBAR' } else { 'NVIDIA Defaults (P2 + Auto rBAR)' }
     if ($DryRun) {
-        Write-Host "[DRY-RUN] Would import '$Label' ($nipPath) using $exe" -ForegroundColor Yellow
+        Write-Host "[DRY-RUN] Would apply GPU profile via NVAPI DRS: $label" -ForegroundColor Yellow
         return
     }
-    $proc = Start-Process -FilePath $exe -ArgumentList @('-silentImport', '-mergeImport', "`"$nipPath`"") -Wait -PassThru
-    if ($proc.ExitCode -ne 0) { throw "nvidiaProfileInspector failed (exit $($proc.ExitCode))" }
-    Write-Host "[OK] Applied GPU profile: $Label" -ForegroundColor Green
+    Initialize-NvapiDrs
+    $ids = [uint32[]]@(0x50166C5E, 0x000F00BA, 0x000BFA21, 0x000F00BB)
+    $vals = if ($EnableP0Rebar) { [uint32[]]@(0, 1, 2, 1) } else { [uint32[]]@(1, 0, 1, 0) }
+    [NvapiDrsClient]::ApplySettings($ids, $vals, [uint32]0x000F00FF, [uint64]1073741824)
+    Write-Host "[OK] Applied GPU profile via NVAPI: $label" -ForegroundColor Green
 }
 
 function Invoke-Rollback {
@@ -328,7 +472,7 @@ function Get-PatchStatusSummary {
 }
 
 function Show-InteractiveMenu {
-    param([string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus)
+    param([string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus, [bool]$SigBypassed, [hashtable]$GpuProfileStatus)
     Write-Host '============================================' -ForegroundColor Cyan
     Write-Host ' NVIDIA NVENC Patch - Windows' -ForegroundColor Cyan
     Write-Host '============================================' -ForegroundColor Cyan
@@ -338,6 +482,11 @@ function Show-InteractiveMenu {
     else              { Write-Host '  Support Status : Not officially supported' -ForegroundColor Red }
     Write-Host '  Patch Status   : ' -NoNewline -ForegroundColor White
     Write-Host $PatchStatus.Text -ForegroundColor $PatchStatus.Color
+    Write-Host '  Sig Check      : ' -NoNewline -ForegroundColor White
+    if ($SigBypassed) { Write-Host 'Bypassed (Streaming Fix active)' -ForegroundColor Green }
+    else              { Write-Host 'Default (Enforced)' -ForegroundColor DarkGray }
+    Write-Host '  GPU Profile    : ' -NoNewline -ForegroundColor White
+    Write-Host $GpuProfileStatus.Text -ForegroundColor $GpuProfileStatus.Color
     Write-Host '--------------------------------------------' -ForegroundColor DarkGray
 
     if ($IsSupported) {
@@ -351,7 +500,8 @@ function Show-InteractiveMenu {
     Write-Host '  [4] Test NVENC (Run Benchmark)' -ForegroundColor White
     $betaLabel = if ($IsSupported) { '  [5] Beta Auto-Patch (Experimental)' } else { '  [5] Beta Auto-Patch (Experimental - Only option for unsupported driver)' }
     Write-Host $betaLabel -ForegroundColor Red
-    Write-Host '  [6] Apply Skip Signature Check (Streaming Fix)' -ForegroundColor White
+    $sigLabel = if ($SigBypassed) { '  [6] Remove Skip Signature Check (Restore Default)' } else { '  [6] Apply Skip Signature Check (Streaming Fix)' }
+    Write-Host $sigLabel -ForegroundColor White
     Write-Host '  [7] Apply GPU Profile: P0 State + Global rBAR' -ForegroundColor White
     Write-Host '  [8] Restore GPU Profile: NVIDIA Defaults' -ForegroundColor White
     Write-Host ''
@@ -375,8 +525,10 @@ $isSupported      = ($null -ne $patchDir)
 $targetDlls       = @((Join-Path $env:WINDIR 'System32\nvencodeapi64.dll'), (Join-Path $env:WINDIR 'SysWOW64\nvencodeapi.dll'))
 
 if ($Menu) {
-    $patchStatus = Get-PatchStatusSummary -TargetDlls $targetDlls -PatchDir $patchDir
-    $sel = Show-InteractiveMenu -PlatformName $detectedPlatform -VersionName $detectedVersion -IsSupported $isSupported -PatchStatus $patchStatus
+    $patchStatus      = Get-PatchStatusSummary -TargetDlls $targetDlls -PatchDir $patchDir
+    $sigBypassed      = Get-SigCheckStatus
+    $gpuProfileStatus = Get-GpuProfileStatus
+    $sel = Show-InteractiveMenu -PlatformName $detectedPlatform -VersionName $detectedVersion -IsSupported $isSupported -PatchStatus $patchStatus -SigBypassed $sigBypassed -GpuProfileStatus $gpuProfileStatus
     switch ($sel) {
         '1' {
             if (-not (Confirm-MenuAction -Title 'Applying Official NVENC Patch' -Color Yellow -Warnings @(
@@ -411,11 +563,18 @@ if ($Menu) {
             $Beta = $true
         }
         '6' {
-            if (-not (Confirm-MenuAction -Title 'Applying Skip Signature Check' -Color Yellow -Warnings @(
-                'Imports win\skip_sig_check\skip_sig_check.reg into HKLM.',
-                'Bypasses DLL signature verification in NVIDIA streaming software.'
-            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
-            $SkipSigCheck = $true
+            if ($sigBypassed) {
+                if (-not (Confirm-MenuAction -Title 'Removing Skip Signature Check' -Color Yellow -Warnings @(
+                    'Removes the signature bypass keys from HKLM.'
+                ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+                $RemoveSigCheck = $true
+            } else {
+                if (-not (Confirm-MenuAction -Title 'Applying Skip Signature Check' -Color Yellow -Warnings @(
+                    'Imports win\skip_sig_check\skip_sig_check.reg into HKLM.',
+                    'Bypasses DLL signature verification in NVIDIA streaming software.'
+                ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+                $SkipSigCheck = $true
+            }
         }
         '7' {
             if (-not (Confirm-MenuAction -Title 'Applying GPU Profile: P0 State + Global rBAR' -Color Yellow -Warnings @(
@@ -440,6 +599,7 @@ if (-not $DryRun -and -not $isAdmin) {
     if ($Rollback)       { $fwd['Rollback'] = $true }
     if ($Beta)           { $fwd['Beta'] = $true }
     if ($SkipSigCheck)   { $fwd['SkipSigCheck'] = $true }
+    if ($RemoveSigCheck) { $fwd['RemoveSigCheck'] = $true }
     if ($ApplyP0Rebar)   { $fwd['ApplyP0Rebar'] = $true }
     if ($RestoreProfile) { $fwd['RestoreProfile'] = $true }
     Request-Elevation -ScriptPath $PSCommandPath -BoundParams $fwd
@@ -450,8 +610,9 @@ $backupDir  = Join-Path (Join-Path $winRoot 'backup') $detectedVersion
 
 try {
     if ($SkipSigCheck)   { Invoke-SkipSigCheck -DryRun:$DryRun; exit 0 }
-    if ($ApplyP0Rebar)   { Invoke-NvidiaProfile -ProfileFileName 'p0_rebar.nip' -Label 'P0 State + Global rBAR' -DryRun:$DryRun; exit 0 }
-    if ($RestoreProfile) { Invoke-NvidiaProfile -ProfileFileName 'default_restore.nip' -Label 'NVIDIA Defaults' -DryRun:$DryRun; exit 0 }
+    if ($RemoveSigCheck) { Invoke-SkipSigCheck -Remove -DryRun:$DryRun; exit 0 }
+    if ($ApplyP0Rebar)   { Invoke-NvidiaProfile -EnableP0Rebar $true  -DryRun:$DryRun; exit 0 }
+    if ($RestoreProfile) { Invoke-NvidiaProfile -EnableP0Rebar $false -DryRun:$DryRun; exit 0 }
     if ($Rollback) { Invoke-Rollback -BackupDir $backupDir -TargetDlls $targetDlls -DryRun:$DryRun; exit 0 }
     if ($Beta) {
         if ($patchDir) { Write-Host "Note: Official patch folder exists ($patchDir), running Beta scan as requested." -ForegroundColor Yellow }

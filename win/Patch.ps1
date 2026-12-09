@@ -13,7 +13,10 @@ param(
     [switch]$DryRun,
     [switch]$Rollback,
     [switch]$Beta,
-    [switch]$Menu
+    [switch]$Menu,
+    [switch]$SkipSigCheck,
+    [switch]$ApplyP0Rebar,
+    [switch]$RestoreProfile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -228,6 +231,47 @@ function Invoke-BetaBytecodePatch {
     throw "No known NVENC bytecode signature matched unambiguously in $DllPath."
 }
 
+function Invoke-SkipSigCheck {
+    param([switch]$DryRun)
+    $regPath = Join-Path $PSScriptRoot 'skip_sig_check\skip_sig_check.reg'
+    if (-not (Test-Path $regPath)) { throw "Missing registry file: $regPath" }
+    if ($DryRun) {
+        Write-Host "[DRY-RUN] Would import registry keys from $regPath" -ForegroundColor Yellow
+        return
+    }
+    & reg.exe import $regPath
+    if ($LASTEXITCODE -ne 0) { throw "reg import failed (exit $LASTEXITCODE)" }
+    Write-Host '[OK] Skip Signature Check registry keys applied (reboot/driver restart may be required).' -ForegroundColor Green
+}
+
+function Invoke-NvidiaProfile {
+    param([string]$ProfileFileName, [string]$Label, [switch]$DryRun)
+    $nipPath = Join-Path (Join-Path $PSScriptRoot 'profiles') $ProfileFileName
+    if (-not (Test-Path $nipPath)) { throw "Missing profile file: $nipPath" }
+
+    $repoParent = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
+    $candidates = @(
+        (Join-Path $repoParent 'nvidiaProfileInspector\nvidiaProfileInspector.exe'),
+        (Join-Path $PSScriptRoot 'tools\nvidiaProfileInspector\nvidiaProfileInspector.exe')
+    )
+    $exe = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $exe) {
+        $cmd = Get-Command 'nvidiaProfileInspector.exe' -EA SilentlyContinue
+        if ($cmd) { $exe = $cmd.Source }
+    }
+    if (-not $exe) {
+        throw 'nvidiaProfileInspector.exe not found (expected in ..\nvidiaProfileInspector\ or PATH).'
+    }
+
+    if ($DryRun) {
+        Write-Host "[DRY-RUN] Would import '$Label' ($nipPath) using $exe" -ForegroundColor Yellow
+        return
+    }
+    $proc = Start-Process -FilePath $exe -ArgumentList @('-silentImport', '-mergeImport', "`"$nipPath`"") -Wait -PassThru
+    if ($proc.ExitCode -ne 0) { throw "nvidiaProfileInspector failed (exit $($proc.ExitCode))" }
+    Write-Host "[OK] Applied GPU profile: $Label" -ForegroundColor Green
+}
+
 function Invoke-Rollback {
     param([string]$BackupDir, [string[]]$TargetDlls, [switch]$DryRun)
     if (-not (Test-Path $BackupDir)) { throw "Backup directory not found: $BackupDir" }
@@ -307,11 +351,14 @@ function Show-InteractiveMenu {
     Write-Host '  [4] Test NVENC (Run Benchmark)' -ForegroundColor White
     $betaLabel = if ($IsSupported) { '  [5] Beta Auto-Patch (Experimental)' } else { '  [5] Beta Auto-Patch (Experimental - Only option for unsupported driver)' }
     Write-Host $betaLabel -ForegroundColor Red
+    Write-Host '  [6] Apply Skip Signature Check (Streaming Fix)' -ForegroundColor White
+    Write-Host '  [7] Apply GPU Profile: P0 State + Global rBAR' -ForegroundColor White
+    Write-Host '  [8] Restore GPU Profile: NVIDIA Defaults' -ForegroundColor White
     Write-Host ''
 
-    $valid = if ($IsSupported) { @('1','2','3','4','5') } else { @('2','3','4','5') }
+    $valid = if ($IsSupported) { @('1','2','3','4','5','6','7','8') } else { @('2','3','4','5','6','7','8') }
     while ($true) {
-        $c = (Read-Host ($(if ($IsSupported) { 'Select an option [1-5]: ' } else { 'Select an option [2-5]: ' }))).Trim()
+        $c = (Read-Host ($(if ($IsSupported) { 'Select an option [1-8]: ' } else { 'Select an option [2-8]: ' }))).Trim()
         if ($valid -contains $c) { return $c }
         Write-Host "Invalid selection '$c'. Choose one of: $($valid -join ', ')." -ForegroundColor Yellow
     }
@@ -363,6 +410,26 @@ if ($Menu) {
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $Beta = $true
         }
+        '6' {
+            if (-not (Confirm-MenuAction -Title 'Applying Skip Signature Check' -Color Yellow -Warnings @(
+                'Imports win\skip_sig_check\skip_sig_check.reg into HKLM.',
+                'Bypasses DLL signature verification in NVIDIA streaming software.'
+            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+            $SkipSigCheck = $true
+        }
+        '7' {
+            if (-not (Confirm-MenuAction -Title 'Applying GPU Profile: P0 State + Global rBAR' -Color Yellow -Warnings @(
+                'Disables CUDA P2 state (keeps VRAM at P0 max clock under CUDA/NVENC load).',
+                'Forces Resizable BAR globally; some older games may behave differently.'
+            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+            $ApplyP0Rebar = $true
+        }
+        '8' {
+            if (-not (Confirm-MenuAction -Title 'Restoring GPU Profile: NVIDIA Defaults' -Color Yellow -Warnings @(
+                'Re-enables default CUDA P2 State (On) and resets rBAR to driver defaults.'
+            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+            $RestoreProfile = $true
+        }
     }
     Write-Host ''
 }
@@ -370,8 +437,11 @@ if ($Menu) {
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $DryRun -and -not $isAdmin) {
     $fwd = @{}; foreach ($k in $PSBoundParameters.Keys) { if ($k -ne 'Menu') { $fwd[$k] = $PSBoundParameters[$k] } }
-    if ($Rollback) { $fwd['Rollback'] = $true }
-    if ($Beta)     { $fwd['Beta'] = $true }
+    if ($Rollback)       { $fwd['Rollback'] = $true }
+    if ($Beta)           { $fwd['Beta'] = $true }
+    if ($SkipSigCheck)   { $fwd['SkipSigCheck'] = $true }
+    if ($ApplyP0Rebar)   { $fwd['ApplyP0Rebar'] = $true }
+    if ($RestoreProfile) { $fwd['RestoreProfile'] = $true }
     Request-Elevation -ScriptPath $PSCommandPath -BoundParams $fwd
 }
 
@@ -379,6 +449,9 @@ Write-Host "Platform      : $detectedPlatform`nDriver Version: $detectedVersion"
 $backupDir  = Join-Path (Join-Path $winRoot 'backup') $detectedVersion
 
 try {
+    if ($SkipSigCheck)   { Invoke-SkipSigCheck -DryRun:$DryRun; exit 0 }
+    if ($ApplyP0Rebar)   { Invoke-NvidiaProfile -ProfileFileName 'p0_rebar.nip' -Label 'P0 State + Global rBAR' -DryRun:$DryRun; exit 0 }
+    if ($RestoreProfile) { Invoke-NvidiaProfile -ProfileFileName 'default_restore.nip' -Label 'NVIDIA Defaults' -DryRun:$DryRun; exit 0 }
     if ($Rollback) { Invoke-Rollback -BackupDir $backupDir -TargetDlls $targetDlls -DryRun:$DryRun; exit 0 }
     if ($Beta) {
         if ($patchDir) { Write-Host "Note: Official patch folder exists ($patchDir), running Beta scan as requested." -ForegroundColor Yellow }

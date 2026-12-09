@@ -17,7 +17,9 @@ param(
     [switch]$SkipSigCheck,
     [switch]$RemoveSigCheck,
     [switch]$ApplyP0Rebar,
-    [switch]$RestoreProfile
+    [switch]$RestoreProfile,
+    [switch]$ApplyGamingTweaks,
+    [switch]$RestoreGamingTweaks
 )
 
 $ErrorActionPreference = 'Stop'
@@ -355,6 +357,28 @@ public static class NvapiDrsClient {
         } finally { _destroy(hSess); }
     }
 
+    public static void ApplyDwords(uint[] dwordIds, uint[] dwordVals) {
+        EnsureInit();
+        IntPtr hSess = IntPtr.Zero, hProf = IntPtr.Zero;
+        int st = _create(ref hSess);
+        if (st != 0) throw new Exception("DRS_CreateSession failed: " + st);
+        try {
+            st = _load(hSess);
+            if (st != 0) throw new Exception("DRS_LoadSettings failed: " + st);
+            st = _base(hSess, ref hProf);
+            if (st != 0) throw new Exception("DRS_GetBaseProfile failed: " + st);
+
+            for (int i = 0; i < dwordIds.Length; i++) {
+                var s = NewSetting(dwordIds[i], 0);
+                Buffer.BlockCopy(BitConverter.GetBytes(dwordVals[i]), 0, s.currentValue, 0, 4);
+                st = _set(hSess, hProf, ref s, 0, 0);
+                if (st != 0) throw new Exception("DRS_SetSetting(0x" + dwordIds[i].ToString("X8") + ") failed: " + st);
+            }
+            st = _save(hSess);
+            if (st != 0) throw new Exception("DRS_SaveSettings failed: " + st);
+        } finally { _destroy(hSess); }
+    }
+
     public static void ApplySettings(uint[] dwordIds, uint[] dwordVals, uint qwordId, ulong qwordVal) {
         EnsureInit();
         IntPtr hSess = IntPtr.Zero, hProf = IntPtr.Zero;
@@ -416,6 +440,35 @@ function Invoke-NvidiaProfile {
     Write-Host "[OK] Applied GPU profile via NVAPI: $label" -ForegroundColor Green
 }
 
+function Get-GamingTweaksStatus {
+    try {
+        Initialize-NvapiDrs
+        $pm = [NvapiDrsClient]::GetBaseDword(0x1057EB71)
+        $ll = [NvapiDrsClient]::GetBaseDword(0x0005F543)
+        $sc = [NvapiDrsClient]::GetBaseDword(0x00AC8497)
+        if ($pm -eq 1 -and $ll -ge 1 -and $sc -eq 0xFFFFFFFF) {
+            return @{ Text = 'Active (Max Perf + Low Latency + Unlimited Cache)'; Color = [ConsoleColor]::Green }
+        }
+        return @{ Text = 'Default (Optimal + LL Off)'; Color = [ConsoleColor]::DarkGray }
+    } catch {
+        return @{ Text = 'Unavailable (nvapi64.dll)'; Color = [ConsoleColor]::DarkGray }
+    }
+}
+
+function Invoke-GamingTweaks {
+    param([bool]$Enable, [switch]$DryRun)
+    $label = if ($Enable) { 'Gaming Tweaks (Max Perf + Low Latency + Unlimited Cache)' } else { 'Gaming Defaults (Optimal + LL Off + 16GB Cache)' }
+    if ($DryRun) {
+        Write-Host "[DRY-RUN] Would apply via NVAPI DRS: $label" -ForegroundColor Yellow
+        return
+    }
+    Initialize-NvapiDrs
+    $ids  = [uint32[]]@(0x00AC8497, 0x0005F543, 0x10835000, 0x1057EB71)
+    $vals = if ($Enable) { [uint32[]]@(0xFFFFFFFF, 1, 1, 1) } else { [uint32[]]@(0x00004000, 0, 0, 5) }
+    [NvapiDrsClient]::ApplyDwords($ids, $vals)
+    Write-Host "[OK] Applied via NVAPI: $label" -ForegroundColor Green
+}
+
 function Invoke-Rollback {
     param([string]$BackupDir, [string[]]$TargetDlls, [switch]$DryRun)
     if (-not (Test-Path $BackupDir)) { throw "Backup directory not found: $BackupDir" }
@@ -472,7 +525,7 @@ function Get-PatchStatusSummary {
 }
 
 function Show-InteractiveMenu {
-    param([string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus, [bool]$SigBypassed, [hashtable]$GpuProfileStatus)
+    param([string]$PlatformName, [string]$VersionName, [bool]$IsSupported, [hashtable]$PatchStatus, [bool]$SigBypassed, [hashtable]$GpuProfileStatus, [hashtable]$GamingStatus)
     Write-Host '============================================' -ForegroundColor Cyan
     Write-Host ' NVIDIA NVENC Patch - Windows' -ForegroundColor Cyan
     Write-Host '============================================' -ForegroundColor Cyan
@@ -487,6 +540,8 @@ function Show-InteractiveMenu {
     else              { Write-Host 'Default (Enforced)' -ForegroundColor DarkGray }
     Write-Host '  GPU Profile    : ' -NoNewline -ForegroundColor White
     Write-Host $GpuProfileStatus.Text -ForegroundColor $GpuProfileStatus.Color
+    Write-Host '  Gaming Tweaks  : ' -NoNewline -ForegroundColor White
+    Write-Host $GamingStatus.Text -ForegroundColor $GamingStatus.Color
     Write-Host '--------------------------------------------' -ForegroundColor DarkGray
 
     if ($IsSupported) {
@@ -504,11 +559,13 @@ function Show-InteractiveMenu {
     Write-Host $sigLabel -ForegroundColor White
     Write-Host '  [7] Apply GPU Profile: P0 State + Global rBAR' -ForegroundColor White
     Write-Host '  [8] Restore GPU Profile: NVIDIA Defaults' -ForegroundColor White
+    Write-Host '  [9] Apply Gaming Tweaks (Max Perf + Low Latency + Unlimited Cache)' -ForegroundColor White
+    Write-Host '  [0] Restore Gaming Tweaks (Optimal + LL Off + 16GB Cache)' -ForegroundColor White
     Write-Host ''
 
-    $valid = if ($IsSupported) { @('1','2','3','4','5','6','7','8') } else { @('2','3','4','5','6','7','8') }
+    $valid = if ($IsSupported) { @('1','2','3','4','5','6','7','8','9','0') } else { @('2','3','4','5','6','7','8','9','0') }
     while ($true) {
-        $c = (Read-Host ($(if ($IsSupported) { 'Select an option [1-8]: ' } else { 'Select an option [2-8]: ' }))).Trim()
+        $c = (Read-Host ($(if ($IsSupported) { 'Select an option [0-9]: ' } else { 'Select an option [0,2-9]: ' }))).Trim()
         if ($valid -contains $c) { return $c }
         Write-Host "Invalid selection '$c'. Choose one of: $($valid -join ', ')." -ForegroundColor Yellow
     }
@@ -528,7 +585,8 @@ if ($Menu) {
     $patchStatus      = Get-PatchStatusSummary -TargetDlls $targetDlls -PatchDir $patchDir
     $sigBypassed      = Get-SigCheckStatus
     $gpuProfileStatus = Get-GpuProfileStatus
-    $sel = Show-InteractiveMenu -PlatformName $detectedPlatform -VersionName $detectedVersion -IsSupported $isSupported -PatchStatus $patchStatus -SigBypassed $sigBypassed -GpuProfileStatus $gpuProfileStatus
+    $gamingStatus     = Get-GamingTweaksStatus
+    $sel = Show-InteractiveMenu -PlatformName $detectedPlatform -VersionName $detectedVersion -IsSupported $isSupported -PatchStatus $patchStatus -SigBypassed $sigBypassed -GpuProfileStatus $gpuProfileStatus -GamingStatus $gamingStatus
     switch ($sel) {
         '1' {
             if (-not (Confirm-MenuAction -Title 'Applying Official NVENC Patch' -Color Yellow -Warnings @(
@@ -589,6 +647,19 @@ if ($Menu) {
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $RestoreProfile = $true
         }
+        '9' {
+            if (-not (Confirm-MenuAction -Title 'Applying Gaming Tweaks' -Color Yellow -Warnings @(
+                'Sets Power Management = Prefer maximum performance (higher idle power).',
+                'Sets Ultra Low Latency = On and Shader Cache = Unlimited.'
+            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+            $ApplyGamingTweaks = $true
+        }
+        '0' {
+            if (-not (Confirm-MenuAction -Title 'Restoring Gaming Defaults' -Color Yellow -Warnings @(
+                'Restores Power Management = Optimal, Low Latency = Off, Shader Cache = 16GB.'
+            ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
+            $RestoreGamingTweaks = $true
+        }
     }
     Write-Host ''
 }
@@ -596,12 +667,14 @@ if ($Menu) {
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $DryRun -and -not $isAdmin) {
     $fwd = @{}; foreach ($k in $PSBoundParameters.Keys) { if ($k -ne 'Menu') { $fwd[$k] = $PSBoundParameters[$k] } }
-    if ($Rollback)       { $fwd['Rollback'] = $true }
-    if ($Beta)           { $fwd['Beta'] = $true }
-    if ($SkipSigCheck)   { $fwd['SkipSigCheck'] = $true }
-    if ($RemoveSigCheck) { $fwd['RemoveSigCheck'] = $true }
-    if ($ApplyP0Rebar)   { $fwd['ApplyP0Rebar'] = $true }
-    if ($RestoreProfile) { $fwd['RestoreProfile'] = $true }
+    if ($Rollback)            { $fwd['Rollback'] = $true }
+    if ($Beta)                { $fwd['Beta'] = $true }
+    if ($SkipSigCheck)        { $fwd['SkipSigCheck'] = $true }
+    if ($RemoveSigCheck)      { $fwd['RemoveSigCheck'] = $true }
+    if ($ApplyP0Rebar)        { $fwd['ApplyP0Rebar'] = $true }
+    if ($RestoreProfile)      { $fwd['RestoreProfile'] = $true }
+    if ($ApplyGamingTweaks)   { $fwd['ApplyGamingTweaks'] = $true }
+    if ($RestoreGamingTweaks) { $fwd['RestoreGamingTweaks'] = $true }
     Request-Elevation -ScriptPath $PSCommandPath -BoundParams $fwd
 }
 
@@ -609,10 +682,12 @@ Write-Host "Platform      : $detectedPlatform`nDriver Version: $detectedVersion"
 $backupDir  = Join-Path (Join-Path $winRoot 'backup') $detectedVersion
 
 try {
-    if ($SkipSigCheck)   { Invoke-SkipSigCheck -DryRun:$DryRun; exit 0 }
-    if ($RemoveSigCheck) { Invoke-SkipSigCheck -Remove -DryRun:$DryRun; exit 0 }
-    if ($ApplyP0Rebar)   { Invoke-NvidiaProfile -EnableP0Rebar $true  -DryRun:$DryRun; exit 0 }
-    if ($RestoreProfile) { Invoke-NvidiaProfile -EnableP0Rebar $false -DryRun:$DryRun; exit 0 }
+    if ($SkipSigCheck)        { Invoke-SkipSigCheck -DryRun:$DryRun; exit 0 }
+    if ($RemoveSigCheck)      { Invoke-SkipSigCheck -Remove -DryRun:$DryRun; exit 0 }
+    if ($ApplyP0Rebar)        { Invoke-NvidiaProfile -EnableP0Rebar $true  -DryRun:$DryRun; exit 0 }
+    if ($RestoreProfile)      { Invoke-NvidiaProfile -EnableP0Rebar $false -DryRun:$DryRun; exit 0 }
+    if ($ApplyGamingTweaks)   { Invoke-GamingTweaks  -Enable $true  -DryRun:$DryRun; exit 0 }
+    if ($RestoreGamingTweaks) { Invoke-GamingTweaks  -Enable $false -DryRun:$DryRun; exit 0 }
     if ($Rollback) { Invoke-Rollback -BackupDir $backupDir -TargetDlls $targetDlls -DryRun:$DryRun; exit 0 }
     if ($Beta) {
         if ($patchDir) { Write-Host "Note: Official patch folder exists ($patchDir), running Beta scan as requested." -ForegroundColor Yellow }

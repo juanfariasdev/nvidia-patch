@@ -36,17 +36,17 @@ $lines += "TEST DATE: $timestampDisplay"
 $lines += "HARDWARE / DRIVER: $gpuInfo"
 $lines += '============================================================'
 
-Write-Host '1/3 - RAW THROUGHPUT TEST (1 Single Stream - Preset P4)...' -ForegroundColor Cyan
+Write-Host '1/4 - RAW THROUGHPUT TEST (1 Single Stream - Preset P4)...' -ForegroundColor Cyan
 $t1 = Measure-Command {
     & $ffmpeg -loglevel error -f lavfi -i color=c=blue:s=1920x1080:r=60 -t 10 `
         -vf format=nv12,hwupload_cuda -c:v h264_nvenc -preset p4 -f null -
 }
 $fpsPeak = [math]::Round(600 / $t1.TotalSeconds, 1)
-$lines += "[1/3] Raw Throughput (1080p P4): $fpsPeak fps (~$([math]::Floor($fpsPeak / 30))x 1080p30 streams)"
+$lines += "[1/4] Raw Throughput (1080p P4): $fpsPeak fps (~$([math]::Floor($fpsPeak / 30))x 1080p30 streams)"
 
 $sessions = 15
 $framesPerSession = 600
-Write-Host "2/3 - CONCURRENCY TEST ($sessions Simultaneous Sessions)..." -ForegroundColor Cyan
+Write-Host "2/4 - CONCURRENCY TEST ($sessions Simultaneous Sessions)..." -ForegroundColor Cyan
 $procs = 1..$sessions | ForEach-Object {
     Start-Process -NoNewWindow -PassThru -FilePath $ffmpeg -ArgumentList (
         "-loglevel error -f lavfi -i color=c=green:s=1920x1080:r=60 -frames:v $framesPerSession " +
@@ -59,16 +59,28 @@ $succeeded = $sessions - $failed
 $fpsTotal = [math]::Round(($succeeded * $framesPerSession) / $t2.TotalSeconds, 1)
 $fpsAvg = if ($succeeded -gt 0) { [math]::Round($fpsTotal / $succeeded, 1) } else { 0 }
 
-$lines += "[2/3] Concurrency ($sessions sessions): Succeeded = $succeeded | Failed = $failed | Time = $([math]::Round($t2.TotalSeconds, 2))s"
+$lines += "[2/4] Concurrency ($sessions sessions): Succeeded = $succeeded | Failed = $failed | Time = $([math]::Round($t2.TotalSeconds, 2))s"
 $lines += "      Aggregate FPS = $fpsTotal fps | Avg per Session = $fpsAvg fps"
 
-Write-Host '3/3 - MAX QUALITY TEST (Preset P7 + Tune HQ + 2-Pass)...' -ForegroundColor Cyan
+Write-Host '3/4 - MAX QUALITY TEST (Preset P7 + Tune HQ + 2-Pass)...' -ForegroundColor Cyan
 $t3 = Measure-Command {
     & $ffmpeg -loglevel error -f lavfi -i color=c=red:s=1920x1080:r=60 -t 10 `
         -vf format=nv12,hwupload_cuda -c:v h264_nvenc -preset p7 -tune hq -multipass fullres -f null -
 }
 $fpsQuality = [math]::Round(600 / $t3.TotalSeconds, 1)
-$lines += "[3/3] Max Quality (1080p P7): $fpsQuality fps"
+$lines += "[3/4] Max Quality (1080p P7): $fpsQuality fps"
+
+Write-Host '4/4 - CUDA COMPUTE & VRAM TEST (1080p -> 4K -> 1080p scale_cuda)...' -ForegroundColor Cyan
+$t4 = Measure-Command {
+    & $ffmpeg -loglevel error -f lavfi -i testsrc2=s=1920x1080:r=60 -t 5 `
+        -vf "format=nv12,hwupload_cuda,scale_cuda=3840:2160,scale_cuda=1920:1080" -f null -
+}
+if ($LASTEXITCODE -ne 0) {
+    $lines += '[4/4] CUDA Compute (scale_cuda 4K): FAILED'
+} else {
+    $fpsCuda = [math]::Round(300 / $t4.TotalSeconds, 1)
+    $lines += "[4/4] CUDA Compute (scale_cuda 4K): $fpsCuda fps ($([math]::Round($t4.TotalSeconds, 2))s)"
+}
 $lines += '============================================================'
 
 $lines | ForEach-Object { Write-Host $_ -ForegroundColor White }

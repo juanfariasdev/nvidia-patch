@@ -22,7 +22,8 @@ param(
     [switch]$RestoreGamingTweaks,
     [switch]$CleanShaderCache,
     [switch]$EnableDlssOverride,
-    [switch]$DisableDlssOverride
+    [switch]$DisableDlssOverride,
+    [switch]$DumpInfo
 )
 
 $ErrorActionPreference = 'Stop'
@@ -288,6 +289,7 @@ public static class NvapiDrsClient {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetBaseProfileDel(IntPtr hSession, ref IntPtr hProfile);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int GetSettingDel(IntPtr hSession, IntPtr hProfile, uint settingId, ref NVDRS_SETTING setting, ref uint x);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int SetSettingDel(IntPtr hSession, IntPtr hProfile, ref NVDRS_SETTING setting, uint x, uint y);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] private delegate int DeleteSettingDel(IntPtr hSession, IntPtr hProfile, uint settingId);
 
     [StructLayout(LayoutKind.Sequential, Pack = 8, CharSet = CharSet.Unicode)]
     private struct NVDRS_SETTING {
@@ -310,6 +312,7 @@ public static class NvapiDrsClient {
     private static GetBaseProfileDel _base;
     private static GetSettingDel _get;
     private static SetSettingDel _set;
+    private static DeleteSettingDel _del;
 
     private static T GetDel<T>(uint id1, uint id2 = 0) where T : class {
         IntPtr p = _qi(id1);
@@ -335,6 +338,7 @@ public static class NvapiDrsClient {
         _base    = GetDel<GetBaseProfileDel>(0xDA8466A0);
         _get     = GetDel<GetSettingDel>(0xEA99498D, 0x73BF8338);
         _set     = GetDel<SetSettingDel>(0x8A2CF5F5, 0x577DD202);
+        _del     = GetDel<DeleteSettingDel>(0xD20D29DF, 0xE4A26362);
     }
 
     private static NVDRS_SETTING NewSetting(uint id, int type) {
@@ -377,6 +381,22 @@ public static class NvapiDrsClient {
                 st = _set(hSess, hProf, ref s, 0, 0);
                 if (st != 0) throw new Exception("DRS_SetSetting(0x" + dwordIds[i].ToString("X8") + ") failed: " + st);
             }
+            st = _save(hSess);
+            if (st != 0) throw new Exception("DRS_SaveSettings failed: " + st);
+        } finally { _destroy(hSess); }
+    }
+
+    public static void DeleteSettings(uint[] settingIds) {
+        EnsureInit();
+        IntPtr hSess = IntPtr.Zero, hProf = IntPtr.Zero;
+        int st = _create(ref hSess);
+        if (st != 0) throw new Exception("DRS_CreateSession failed: " + st);
+        try {
+            st = _load(hSess);
+            if (st != 0) throw new Exception("DRS_LoadSettings failed: " + st);
+            st = _base(hSess, ref hProf);
+            if (st != 0) throw new Exception("DRS_GetBaseProfile failed: " + st);
+            foreach (uint id in settingIds) { _del(hSess, hProf, id); }
             st = _save(hSess);
             if (st != 0) throw new Exception("DRS_SaveSettings failed: " + st);
         } finally { _destroy(hSess); }
@@ -431,15 +451,18 @@ function Get-GpuProfileStatus {
 
 function Invoke-NvidiaProfile {
     param([bool]$EnableP0Rebar, [switch]$DryRun)
-    $label = if ($EnableP0Rebar) { 'P0 State + Global rBAR' } else { 'NVIDIA Defaults (P2 + Auto rBAR)' }
+    $label = if ($EnableP0Rebar) { 'P0 State + Global rBAR' } else { 'NVIDIA Driver Defaults (delete overrides)' }
     if ($DryRun) {
         Write-Host "[DRY-RUN] Would apply GPU profile via NVAPI DRS: $label" -ForegroundColor Yellow
         return
     }
     Initialize-NvapiDrs
     $ids = [uint32[]]@(0x50166C5E, 0x000F00BA, 0x000BFA21, 0x000F00BB)
-    $vals = if ($EnableP0Rebar) { [uint32[]]@(0, 1, 2, 1) } else { [uint32[]]@(1, 0, 1, 0) }
-    [NvapiDrsClient]::ApplySettings($ids, $vals, [uint32]0x000F00FF, [uint64]1073741824)
+    if ($EnableP0Rebar) {
+        [NvapiDrsClient]::ApplySettings($ids, [uint32[]]@(0, 1, 2, 1), [uint32]0x000F00FF, [uint64]1073741824)
+    } else {
+        [NvapiDrsClient]::DeleteSettings([uint32[]]@(0x50166C5E, 0x000F00BA, 0x000BFA21, 0x000F00BB, 0x000F00FF))
+    }
     Write-Host "[OK] Applied GPU profile via NVAPI: $label" -ForegroundColor Green
 }
 
@@ -452,7 +475,7 @@ function Get-GamingTweaksStatus {
         if ($pm -eq 1 -and $ll -ge 1 -and $sc -eq 0xFFFFFFFF) {
             return @{ Text = 'Active (Max Perf + Low Latency + Unlimited Cache)'; Color = [ConsoleColor]::Green }
         }
-        return @{ Text = 'Default (Optimal + LL Off)'; Color = [ConsoleColor]::DarkGray }
+        return @{ Text = 'Default (Driver Controlled)'; Color = [ConsoleColor]::DarkGray }
     } catch {
         return @{ Text = 'Unavailable (nvapi64.dll)'; Color = [ConsoleColor]::DarkGray }
     }
@@ -460,15 +483,18 @@ function Get-GamingTweaksStatus {
 
 function Invoke-GamingTweaks {
     param([bool]$Enable, [switch]$DryRun)
-    $label = if ($Enable) { 'Gaming Tweaks (Max Perf + Low Latency + Unlimited Cache)' } else { 'Gaming Defaults (Optimal + LL Off + 16GB Cache)' }
+    $label = if ($Enable) { 'Gaming Tweaks (Max Perf + Low Latency + Unlimited Cache)' } else { 'Driver Defaults (delete overrides)' }
     if ($DryRun) {
         Write-Host "[DRY-RUN] Would apply via NVAPI DRS: $label" -ForegroundColor Yellow
         return
     }
     Initialize-NvapiDrs
-    $ids  = [uint32[]]@(0x00AC8497, 0x0005F543, 0x10835000, 0x1057EB71)
-    $vals = if ($Enable) { [uint32[]]@(0xFFFFFFFF, 1, 1, 1) } else { [uint32[]]@(0x00004000, 0, 0, 5) }
-    [NvapiDrsClient]::ApplyDwords($ids, $vals)
+    $ids = [uint32[]]@(0x00AC8497, 0x0005F543, 0x10835000, 0x1057EB71)
+    if ($Enable) {
+        [NvapiDrsClient]::ApplyDwords($ids, [uint32[]]@(0xFFFFFFFF, 1, 1, 1))
+    } else {
+        [NvapiDrsClient]::DeleteSettings($ids)
+    }
     Write-Host "[OK] Applied via NVAPI: $label" -ForegroundColor Green
 }
 
@@ -488,16 +514,80 @@ function Get-DlssOverrideStatus {
 
 function Invoke-DlssOverride {
     param([bool]$Enable, [switch]$DryRun)
-    $label = if ($Enable) { 'DLSS Override (Latest DLL + Preset K Transformer)' } else { 'DLSS Default (Game Controlled)' }
+    $label = if ($Enable) { 'DLSS Override (Latest DLL + Preset K Transformer)' } else { 'DLSS Default (delete overrides)' }
     if ($DryRun) {
         Write-Host "[DRY-RUN] Would apply via NVAPI DRS: $label" -ForegroundColor Yellow
         return
     }
     Initialize-NvapiDrs
-    $ids  = [uint32[]]@(0x10E41E01, 0x10E41DF3)
-    $vals = if ($Enable) { [uint32[]]@(1, 0x0000000B) } else { [uint32[]]@(0, 0) }
-    [NvapiDrsClient]::ApplyDwords($ids, $vals)
+    $ids = [uint32[]]@(0x10E41E01, 0x10E41DF3)
+    if ($Enable) {
+        [NvapiDrsClient]::ApplyDwords($ids, [uint32[]]@(1, 0x0000000B))
+    } else {
+        [NvapiDrsClient]::DeleteSettings($ids)
+    }
     Write-Host "[OK] Applied via NVAPI: $label" -ForegroundColor Green
+}
+
+function Invoke-FullSystemDump {
+    param([string]$PlatformName, [string]$VersionName, [switch]$DryRun)
+    $reportsDir = Join-Path $PSScriptRoot 'tools\patch-tester\reports'
+    $stamp = (Get-Date).ToString('yyyy-MM-dd_HH-mm-ss')
+    $outPath = Join-Path $reportsDir ("gpu_dump_$stamp.txt")
+    if ($DryRun) {
+        Write-Host "[DRY-RUN] Would write full GPU & driver dump to $outPath" -ForegroundColor Yellow
+        return
+    }
+    if (-not (Test-Path $reportsDir)) { New-Item -ItemType Directory -Path $reportsDir -Force | Out-Null }
+
+    Initialize-NvapiDrs
+    $drsLines = foreach ($id in @(
+        @{ Name = 'CUDA - Force P2 State'; Id = 0x50166C5E },
+        @{ Name = 'rBAR - Enable';         Id = 0x000F00BA },
+        @{ Name = 'rBAR - Enable v2';      Id = 0x000BFA21 },
+        @{ Name = 'rBAR - Options';        Id = 0x000F00BB },
+        @{ Name = 'Shader Cache Size';     Id = 0x00AC8497 },
+        @{ Name = 'Ultra Low Latency CPL'; Id = 0x0005F543 },
+        @{ Name = 'Ultra Low Latency En';  Id = 0x10835000 },
+        @{ Name = 'Power Management';      Id = 0x1057EB71 },
+        @{ Name = 'DLSS Override En';      Id = 0x10E41E01 },
+        @{ Name = 'DLSS Preset';           Id = 0x10E41DF3 }
+    )) {
+        $v = [NvapiDrsClient]::GetBaseDword([uint32]$id.Id)
+        $hex = if ($v -ge 0) { "0x$(([uint32]$v).ToString('X8'))" } else { 'DriverDefault' }
+        "$($id.Name) (0x$($id.Id.ToString('X8'))) = $v ($hex)"
+    }
+
+    $dlls = @(
+        (Join-Path $env:WINDIR 'System32\nvencodeapi64.dll'),
+        (Join-Path $env:WINDIR 'SysWOW64\nvencodeapi.dll'),
+        (Join-Path $env:WINDIR 'System32\nvapi64.dll')
+    ) | Where-Object { Test-Path $_ } | ForEach-Object {
+        $f = Get-Item $_
+        "$($f.FullName) | Ver=$($f.VersionInfo.FileVersion) | Size=$($f.Length) | SHA256=$((Get-FileHash $f.FullName -Algorithm SHA256).Hash)"
+    }
+
+    $msi = Get-ChildItem 'HKLM:\SYSTEM\CurrentControlSet\Enum\PCI\VEN_10DE*' -Recurse -EA SilentlyContinue |
+        Where-Object { $_.PSChildName -eq 'MessageSignaledInterruptProperties' } |
+        ForEach-Object { "$($_.PSPath) -> MSISupported=$((Get-ItemProperty $_.PSPath -Name MSISupported -EA SilentlyContinue).MSISupported)" }
+
+    @(
+        "=== GPU & DRIVER DUMP ($stamp) ==="
+        "Platform: $PlatformName | Driver: $VersionName | SigCheckBypassed: $(Get-SigCheckStatus)"
+        ''
+        '=== NVAPI DRS BASE PROFILE ==='
+        $drsLines
+        ''
+        '=== SYSTEM DLLS ==='
+        $dlls
+        ''
+        '=== PCIE MSI MODE (VEN_10DE) ==='
+        $msi
+        ''
+        '=== NVIDIA-SMI -Q ==='
+        (& nvidia-smi -q 2>&1)
+    ) | Out-File -FilePath $outPath -Encoding utf8
+    Write-Host "[OK] Full dump saved: $outPath" -ForegroundColor Green
 }
 
 function Invoke-ShaderCacheCleaner {
@@ -673,11 +763,12 @@ function Show-InteractiveMenu {
 
         if ($cat -eq '3') {
             Write-Host "`n--- Benchmark & Maintenance ---" -ForegroundColor Cyan
-            Write-Host '  [1] Run NVENC Benchmark (P4 / 15 Sessions / P7)' -ForegroundColor White
+            Write-Host '  [1] Run NVENC + CUDA Benchmark (P4 / 15 Sessions / P7 / CUDA)' -ForegroundColor White
             Write-Host '  [2] Clean Shader Cache (DXCache / GLCache / D3DSCache)' -ForegroundColor White
+            Write-Host '  [3] Full GPU & System Dump (NVSMI + NVAPI + PCIe)' -ForegroundColor White
             Write-Host '  [0] Back' -ForegroundColor DarkGray
             Write-Host ''
-            $sub = Read-MenuChoice -Valid @('1','2','0') -Prompt 'Select an option [0-2]: '
+            $sub = Read-MenuChoice -Valid @('1','2','3','0') -Prompt 'Select an option [0-3]: '
             if ($sub -eq '0') { continue }
             return "3.$sub"
         }
@@ -796,12 +887,13 @@ if ($Menu) {
             ))) { Write-Host 'Operation cancelled.' -ForegroundColor Gray; exit 0 }
             $CleanShaderCache = $true
         }
+        '3.3' { $DumpInfo = $true }
     }
     Write-Host ''
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $DryRun -and -not $CleanShaderCache -and -not $isAdmin) {
+if (-not $DryRun -and -not $CleanShaderCache -and -not $DumpInfo -and -not $isAdmin) {
     $fwd = @{}; foreach ($k in $PSBoundParameters.Keys) { if ($k -ne 'Menu') { $fwd[$k] = $PSBoundParameters[$k] } }
     if ($Rollback)            { $fwd['Rollback'] = $true }
     if ($Beta)                { $fwd['Beta'] = $true }
@@ -829,6 +921,7 @@ try {
     if ($CleanShaderCache)    { Invoke-ShaderCacheCleaner -DryRun:$DryRun; exit 0 }
     if ($EnableDlssOverride)  { Invoke-DlssOverride -Enable $true  -DryRun:$DryRun; exit 0 }
     if ($DisableDlssOverride) { Invoke-DlssOverride -Enable $false -DryRun:$DryRun; exit 0 }
+    if ($DumpInfo)            { Invoke-FullSystemDump -PlatformName $detectedPlatform -VersionName $detectedVersion -DryRun:$DryRun; exit 0 }
     if ($Rollback) { Invoke-Rollback -BackupDir $backupDir -TargetDlls $targetDlls -DryRun:$DryRun; exit 0 }
     if ($Beta) {
         if ($patchDir) { Write-Host "Note: Official patch folder exists ($patchDir), running Beta scan as requested." -ForegroundColor Yellow }
